@@ -705,6 +705,11 @@ static inline bool id_load_balance(void)
 {
 	return sched_feat(ID_LOAD_BALANCE);
 }
+
+static inline bool id_expeller_share_core(void)
+{
+	return sched_feat(ID_EXPELLER_SHARE_CORE);
+}
 #ifdef CONFIG_SCHED_SMT
 static inline bool need_expel(int this_cpu)
 {
@@ -1016,15 +1021,19 @@ static inline bool is_idle_seeker_task(struct task_struct *p)
 	return ret;
 }
 
+struct lb_env;
 static noinline int
-id_can_migrate_task(struct task_struct *p, struct rq *src_rq, struct rq *dst_rq)
+id_can_migrate_task(struct task_struct *p, struct lb_env *env)
 {
+	struct rq *src_rq = env->src_rq;
+	struct rq *dst_rq = env->dst_rq;
+
 	/* Do not migrate the last highclass, try someone else */
 	if (sched_feat(ID_LAST_HIGHCLASS_STAY) && __is_highclass_task(p)
 	    && src_rq->nr_high_running < 2)
 		goto bad_dst;
 
-	if (!sched_feat(ID_EXPELLER_SHARE_CORE) &&
+	if (!id_expeller_share_core() && env->id_need_redo &&
 	    task_is_expeller(p) && __rq_on_expel(dst_rq))
 		goto bad_dst;
 
@@ -1124,7 +1133,7 @@ id_idle_cpu(struct task_struct *p, int cpu, bool expellee, bool *idle)
 	 * highclass workload are heavy, for others they
 	 * don't really need to worry about this.
 	 */
-	if (!sched_feat(ID_EXPELLER_SHARE_CORE) &&
+	if (!id_expeller_share_core() &&
 	    task_is_expeller(p) && __rq_on_expel(rq))
 		return false;
 
@@ -2311,6 +2320,11 @@ static inline bool is_highclass_task(struct task_struct *p)
 	return false;
 }
 
+static inline bool task_is_expeller(struct task_struct *p)
+{
+	return false;
+}
+
 static inline bool is_idle_seeker_task(struct task_struct *p)
 {
 	return false;
@@ -2368,9 +2382,15 @@ static inline bool id_load_balance(void)
 {
 	return false;
 }
+
+static inline bool id_expeller_share_core(void)
+{
+	return true;
+}
 #ifdef CONFIG_SMP
+struct lb_env;
 static int
-id_can_migrate_task(struct task_struct *p, struct rq *src_rq, struct rq *dst_rq)
+id_can_migrate_task(struct task_struct *p, struct lb_env *env)
 {
 	return -1;
 }
@@ -8928,7 +8948,7 @@ static noinline int select_idle_cpu(struct task_struct *p, struct sched_domain *
 	u64 time;
 	int this = smp_processor_id();
 	int cpu, nr = INT_MAX, id_backup = -1;
-	bool is_seeker, is_expellee;
+	bool is_seeker, is_expellee, id_backup_is_idle = false;
 
 	this_sd = rcu_dereference(*this_cpu_ptr(&sd_llc));
 	if (!this_sd)
@@ -8975,9 +8995,14 @@ static noinline int select_idle_cpu(struct task_struct *p, struct sched_domain *
 			if (!group_identity_disabled()) {
 				if (idle || !is_seeker)
 					break;
-				id_backup = cpu;
+				if (id_backup == -1 || !id_backup_is_idle)
+					id_backup = cpu;
 			} else
 				break;
+		} else if (!group_identity_disabled() && !id_expeller_share_core() &&
+			   task_is_expeller(p) && idle) {
+			id_backup = cpu;
+			id_backup_is_idle = true;
 		}
 	}
 
@@ -10543,7 +10568,7 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	}
 
 	if (!group_identity_disabled()) {
-		ret = id_can_migrate_task(p, env->src_rq, env->dst_rq);
+		ret = id_can_migrate_task(p, env);
 		if (ret != -1)
 			return ret;
 	}
@@ -10594,6 +10619,9 @@ static struct task_struct *detach_one_task(struct lb_env *env)
 
 	lockdep_assert_rq_held(env->src_rq);
 
+#ifdef CONFIG_GROUP_IDENTITY
+redo:
+#endif
 	list_for_each_entry_reverse(p,
 			&env->src_rq->cfs_tasks, se.group_node) {
 		if (!can_migrate_task(p, env))
@@ -10610,6 +10638,12 @@ static struct task_struct *detach_one_task(struct lb_env *env)
 		schedstat_inc(env->sd->lb_gained[env->idle]);
 		return p;
 	}
+#ifdef CONFIG_GROUP_IDENTITY
+	if (!id_expeller_share_core() && env->id_need_redo) {
+		env->id_need_redo = false;
+		goto redo;
+	}
+#endif
 	return NULL;
 }
 
@@ -10750,7 +10784,8 @@ next:
 
 	/*
 	 * Right now, this is one of only two places we collect this stat
-	 * so we can safely collect detach_one_task() stats here rather
+	 * so we can safely collect
+	 *   detach_one_task() stats here rather
 	 * than inside detach_one_task().
 	 */
 	schedstat_add(env->sd->lb_gained[env->idle], detached);
@@ -12708,7 +12743,8 @@ more_balance:
 	}
 
 #ifdef CONFIG_GROUP_IDENTITY
-	if (id_load_balance() && env.imbalance > 0 && env.id_need_redo) {
+	if ((!id_expeller_share_core() || id_load_balance()) &&
+	    env.imbalance > 0 && env.id_need_redo) {
 		env.id_need_redo = false;
 		goto redo;
 	}
@@ -12918,6 +12954,9 @@ static int active_load_balance_cpu_stop(void *data)
 			.src_cpu	= busiest_rq->cpu,
 			.src_rq		= busiest_rq,
 			.idle		= CPU_IDLE,
+#ifdef CONFIG_GROUP_IDENTITY
+			.id_need_redo	= true,
+#endif
 			/*
 			 * can_migrate_task() doesn't need to compute new_dst_cpu
 			 * for active balancing. Since we have CPU_IDLE, but no
