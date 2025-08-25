@@ -59,6 +59,21 @@
 
 #include "internal.h"
 
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+DEFINE_STATIC_KEY_FALSE(brk_thp_aligned_key);
+extern int sysctl_brk_thp_aligned;
+
+static int __init parse_enable_brk_thp_aligned(char *str)
+{
+	static_branch_enable(&brk_thp_aligned_key);
+	sysctl_brk_thp_aligned = 1;
+
+	pr_info("Enabling brk thp aligned\n");
+	return 0;
+}
+__setup("brk_thp_aligned", parse_enable_brk_thp_aligned);
+#endif
+
 #ifndef arch_mmap_check
 #define arch_mmap_check(addr, len, flags)	(0)
 #endif
@@ -238,10 +253,26 @@ SYSCALL_DEFINE1(brk, unsigned long, brk)
 	}
 
 	/*
+	 * Previously, the heap VMA was always page size aligned,
+	 * so oldbrk was guaranteed to be at the VMA's vm_end.
+	 * Now, since the alignment may differ (THP alignment),
+	 * we cannot assume oldbrk is at the VMA end.
+	 * Therefore, we search for the heap VMA and update oldbrk
+	 * to the actual vm_end if needed.
+	 */
+	next = find_vma(mm, oldbrk);
+	if (next && next->vm_start <= oldbrk)
+		oldbrk = next->vm_end;
+
+	/*
 	 * Always allow shrinking brk.
 	 * __do_munmap() may downgrade mmap_lock to read.
+	 *
+	 * Add a new shrink condition: after disabling heap THP alignment,
+	 * if the extended heap does not reach the 2M-aligned boundary,
+	 * the heap VMA should also be shrunk (unmapped).
 	 */
-	if (brk <= mm->brk) {
+	if (brk <= mm->brk || (!brk_thp_aligned_enabled() && newbrk < oldbrk)) {
 		int ret;
 
 		/*
@@ -258,6 +289,19 @@ SYSCALL_DEFINE1(brk, unsigned long, brk)
 			downgraded = true;
 		}
 		goto success;
+	}
+	/*
+	 * When heap THP alignment is enabled, expand the existing heap VMA
+	 * to the next HPAGE_SIZE boundary to facilitate THP usage.
+	 * If the new brk does not exceed the old heap end, return early;
+	 * otherwise, align newbrk upwards to the HPAGE_SIZE boundary.
+	 */
+	if (brk_thp_aligned_enabled()) {
+		if (newbrk <= oldbrk) {
+			mm->brk = brk;
+			goto success;
+		}
+		newbrk = ALIGN(brk, HPAGE_SIZE);
 	}
 
 	/* Check against existing mmap mappings. */
