@@ -21,7 +21,7 @@
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
  */
 #include "sched.h"
-
+#include <linux/context_tracking_state.h>
 /*
  * Targeted preemption latency for CPU-bound tasks:
  *
@@ -1056,8 +1056,35 @@ static inline int get_id_book_cpu_nr_tries(void)
 	return 0;
 }
 
+bool is_sys_aware_enabled(void)
+{
+	return sched_feat(ID_SYS_AWARE);
+}
+EXPORT_SYMBOL_GPL(is_sys_aware_enabled);
+
+#if defined(CONFIG_PREEMPT) || !defined(CONFIG_CONTEXT_TRACKING)
+static inline bool is_cpu_in_sys_mode(int cpu)
+{
+	return false;
+}
+#else
+static inline bool is_cpu_in_sys_mode(int cpu)
+{
+	if (!is_sys_aware_enabled())
+		return false;
+
+	if (!cpu_online(cpu))
+		return false;
+
+	if (cpu_rq(cpu)->curr == cpu_rq(cpu)->idle)
+		return false;
+
+	return per_cpu(sys_tracking.state, cpu) == ST_KERNEL;
+}
+#endif
+
 static noinline bool
-id_idle_cpu(struct task_struct *p, int cpu, bool expellee, bool *idle)
+id_idle_cpu(struct task_struct *p, int cpu, bool expellee, bool *idle, bool *is_sys)
 {
 	struct rq *rq;
 	bool need_expel;
@@ -1107,6 +1134,10 @@ id_idle_cpu(struct task_struct *p, int cpu, bool expellee, bool *idle)
 
 	/* CPU full of underclass is idle for highclass */
 	if (!is_idle) {
+
+		if (is_sys && is_highclass_task(p) && is_cpu_in_sys_mode(cpu))
+			*is_sys = true;
+
 		/*
 		 * For ID_LOAD_BALANCE, CPU full of underclass is also idle
 		 * for normal.
@@ -2353,9 +2384,16 @@ id_wake_affine(struct task_struct *p, int this_cpu, int prev_cpu)
 {
 	return true;
 }
-
+bool is_sys_aware_enabled(void)
+{
+	return false;
+}
+static inline bool is_cpu_in_sys_mode(int cpu)
+{
+	return false;
+}
 static inline bool
-id_idle_cpu(struct task_struct *p, int cpu, bool expellee, bool *idle)
+id_idle_cpu(struct task_struct *p, int cpu, bool expellee, bool *idle, bool *is_sys)
 {
 	bool is_idle = available_idle_cpu(cpu);
 
@@ -6875,7 +6913,7 @@ static void __push_expellee(struct rq *rq)
 			for_each_cpu_wrap(i, traverse_mask, cpu) {
 				struct rq *tmp_rq = cpu_rq(i);
 
-				if (id_idle_cpu(p, i, true, &idle)) {
+				if (id_idle_cpu(p, i, true, &idle, NULL)) {
 					dst_cpu = i;
 					dst_rq = cpu_rq(dst_cpu);
 					/*
@@ -8852,7 +8890,7 @@ static inline int find_idlest_cpu(struct sched_domain *sd, struct task_struct *p
 
 static inline int __select_idle_cpu(int cpu, struct task_struct *p, int *id_backup)
 {
-	bool idle, is_seeker, is_expellee;
+	bool idle, is_seeker, is_expellee, is_sys = false;
 
 	is_seeker = is_idle_seeker_task(p);
 	is_expellee = is_expellee_task(p);
@@ -8862,12 +8900,13 @@ static inline int __select_idle_cpu(int cpu, struct task_struct *p, int *id_back
 	 * a backup option, which will be pick only when
 	 * failed to locate a real idle one.
 	 */
-	if ((id_idle_cpu(p, cpu, is_expellee, &idle) || sched_idle_cpu(cpu)) &&
+	if ((id_idle_cpu(p, cpu, is_expellee, &idle, &is_sys) || sched_idle_cpu(cpu)) &&
 	    sched_cpu_cookie_match(cpu_rq(cpu), p)) {
 		if (!group_identity_disabled()) {
 			if (idle || !is_seeker)
 				return cpu;
-			*id_backup = cpu;
+			if (*id_backup == -1 || !is_sys)
+				*id_backup = cpu;
 		} else
 			return cpu;
 	}
@@ -8978,7 +9017,7 @@ static int select_idle_smt(struct task_struct *p, struct sched_domain *sd, int t
 		if (!cpumask_test_cpu(cpu, task_allowed_cpu(p)) ||
 		    !cpumask_test_cpu(cpu, sched_domain_span(sd)))
 			continue;
-		if (id_idle_cpu(p, cpu, is_expellee, NULL) || sched_idle_cpu(cpu))
+		if (id_idle_cpu(p, cpu, is_expellee, NULL, NULL) || sched_idle_cpu(cpu))
 			return cpu;
 	}
 
@@ -9176,7 +9215,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	 */
 	lockdep_assert_irqs_disabled();
 
-	if ((id_idle_cpu(p, target, is_expellee, NULL) || sched_idle_cpu(target)) &&
+	if ((id_idle_cpu(p, target, is_expellee, NULL, NULL) || sched_idle_cpu(target)) &&
 	    asym_fits_cpu(task_util, util_min, util_max, target))
 		return target;
 
@@ -9184,7 +9223,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	 * If the previous CPU is cache affine and idle, don't be stupid:
 	 */
 	if (prev != target && cpus_share_cache(prev, target) &&
-	    (id_idle_cpu(p, prev, is_expellee, NULL) || sched_idle_cpu(prev)) &&
+	    (id_idle_cpu(p, prev, is_expellee, NULL, NULL) || sched_idle_cpu(prev)) &&
 	    asym_fits_cpu(task_util, util_min, util_max, prev)) {
 
 		if (!static_branch_unlikely(&sched_cluster_active) ||
@@ -9215,7 +9254,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	if (recent_used_cpu != prev &&
 	    recent_used_cpu != target &&
 	    cpus_share_cache(recent_used_cpu, target) &&
-	    (id_idle_cpu(p, recent_used_cpu, is_expellee, NULL) ||
+	    (id_idle_cpu(p, recent_used_cpu, is_expellee, NULL, NULL) ||
 	    sched_idle_cpu(recent_used_cpu)) &&
 	    cpumask_test_cpu(p->recent_used_cpu, task_allowed_cpu(p)) &&
 	    asym_fits_cpu(task_util, util_min, util_max, recent_used_cpu)) {
@@ -9756,7 +9795,7 @@ select:
 		if (is_highclass_task(p) && found_id_idle_cpu()) {
 			rq = cpu_rq(new_cpu);
 			rq_lock(rq, &rf);
-			if (!id_idle_cpu(p, new_cpu, false, NULL)) {
+			if (!id_idle_cpu(p, new_cpu, false, NULL, NULL)) {
 				if (nr_tries > 0) {
 					nr_tries--;
 					rq_unlock(rq, &rf);
